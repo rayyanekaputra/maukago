@@ -1,0 +1,323 @@
+#!/bin/sh
+# maukago — "mauka go": I want Go, now.
+#
+# Installs the official Go toolchain from go.dev.
+#
+#   maukago [version]       install / update (latest stable if no version)
+#   maukago -f [version]    reinstall even if that version is already there
+#   maukago -u              uninstall
+#
+# Where Go goes (asked on first run, then remembered):
+#   -o, --official      /usr/local/go, workspace ~/go         (go.dev/doc/install)
+#   -l, --local         ~/.local/go,   workspace ~/.local/share/go,
+#                       go + installed tools in ~/.local/bin  (no sudo)
+#   -p, --prefix DIR    DIR/go,        workspace ~/go
+#
+# The choice is saved in ~/.config/maukago/config. Without a terminal to ask
+# on (e.g. curl | sh) and nothing saved, --official is used.
+
+set -eu
+
+DL_BASE="https://go.dev/dl"
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/maukago"
+CONF="$CONF_DIR/config"
+
+say()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33mwarn:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() { sed -n '2,19s/^# \{0,1\}//p' "$0"; }
+
+# --- tools ------------------------------------------------------------------
+if command -v curl >/dev/null 2>&1; then
+    fetch()    { curl -fsSL "$1"; }
+    fetch_to() { if [ -t 2 ]; then curl -fL --progress-bar -o "$2" "$1"; else curl -fsSL -o "$2" "$1"; fi; }
+elif command -v wget >/dev/null 2>&1; then
+    fetch()    { wget -qO- "$1"; }
+    fetch_to() { if [ -t 2 ]; then wget -q --show-progress -O "$2" "$1"; else wget -q -O "$2" "$1"; fi; }
+else
+    die "need curl or wget"
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1" | cut -d' ' -f1; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+else
+    die "need sha256sum or shasum"
+fi
+
+command -v tar >/dev/null 2>&1 || die "need tar"
+
+# --- platform ---------------------------------------------------------------
+detect_platform() {
+    case "$(uname -s)" in
+        Linux)   os=linux ;;
+        Darwin)  os=darwin ;;
+        FreeBSD) os=freebsd ;;
+        *) die "unsupported OS: $(uname -s)" ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64)   arch=amd64 ;;
+        aarch64|arm64)  arch=arm64 ;;
+        armv6l|armv7l)  arch=armv6l ;;
+        i386|i686)      arch=386 ;;
+        riscv64)        arch=riscv64 ;;
+        ppc64le)        arch=ppc64le ;;
+        s390x)          arch=s390x ;;
+        loongarch64)    arch=loong64 ;;
+        *) die "unsupported architecture: $(uname -m)" ;;
+    esac
+}
+
+# --- location ---------------------------------------------------------------
+# mode   official | local | custom
+# parent directory that holds go/   (GOROOT = $parent/go)
+expand_home() { case "$1" in "~") echo "$HOME" ;; "~/"*) echo "$HOME/${1#"~/"}" ;; *) echo "$1" ;; esac; }
+
+set_location() {   # mode [dir]
+    mode="$1"
+    case "$mode" in
+        official) parent=/usr/local ;;
+        local)    parent="$HOME/.local" ;;
+        custom)   parent="$(expand_home "$2")"
+                  case "$parent" in /*) ;; *) parent="$PWD/$parent" ;; esac
+                  parent="${parent%/}" ;;
+    esac
+    goroot="$parent/go"
+}
+
+load_config() {
+    [ -f "$CONF" ] || return 1
+    m="$(sed -n 's/^mode=//p' "$CONF")"
+    d="$(sed -n 's/^parent=//p' "$CONF")"
+    [ -n "$m" ] || return 1
+    set_location "$m" "$d"
+}
+
+save_config() {
+    mkdir -p "$CONF_DIR"
+    printf 'mode=%s\nparent=%s\n' "$mode" "$parent" > "$CONF"
+}
+
+ask_location() {
+    {
+        echo "Where should Go live?"
+        echo "  1) official  /usr/local/go   workspace ~/go               (go.dev/doc/install, needs sudo)"
+        echo "  2) local     ~/.local/go     workspace ~/.local/share/go  (all in ~/.local, no sudo)"
+        echo "  3) custom    pick a directory"
+        printf "Choice [1]: "
+    } > /dev/tty
+    read -r choice < /dev/tty || choice=""
+    case "${choice:-1}" in
+        1|official) set_location official ;;
+        2|local)    set_location local ;;
+        3|custom)
+            printf "Directory to put go/ in (e.g. /opt or ~/sdk): " > /dev/tty
+            read -r dir < /dev/tty || dir=""
+            [ -n "$dir" ] || die "no directory given"
+            set_location custom "$dir" ;;
+        *) die "invalid choice: $choice" ;;
+    esac
+}
+
+has_tty() { [ -t 0 ] || { [ -r /dev/tty ] && (: < /dev/tty) 2>/dev/null; }; }
+
+# Use sudo/doas only when we can't write to $parent ourselves.
+pick_root() {
+    as_root=""
+    d="$parent"
+    while [ ! -d "$d" ]; do d="$(dirname "$d")"; done
+    [ -w "$d" ] && return 0
+    if command -v sudo >/dev/null 2>&1; then as_root=sudo
+    elif command -v doas >/dev/null 2>&1; then as_root=doas
+    else die "$parent is not writable and neither sudo nor doas is available"
+    fi
+    say "$parent needs root, using $as_root"
+    $as_root true || die "could not get root with $as_root"   # ask now, not after the download
+}
+
+# --- local-mode extras ------------------------------------------------------
+link_dir()  { [ "$mode" = local ] && echo "$HOME/.local/bin"; }
+LOCAL_GOPATH="$HOME/.local/share/go"
+LOCAL_GOBIN="$HOME/.local/bin"
+
+# --- uninstall --------------------------------------------------------------
+uninstall() {
+    pick_root
+    if [ "$mode" = local ]; then
+        for b in go gofmt; do
+            l="$LOCAL_GOBIN/$b"
+            [ -L "$l" ] && [ "$(readlink "$l")" = "$goroot/bin/$b" ] && rm -f "$l"
+        done
+        # undo our `go env -w` settings, but only if they're still ours
+        envfile="$(go_env_file)"
+        if [ -f "$envfile" ]; then
+            grep -vx -e "GOPATH=$LOCAL_GOPATH" -e "GOBIN=$LOCAL_GOBIN" "$envfile" > "$envfile.tmp" || true
+            mv "$envfile.tmp" "$envfile"
+        fi
+    fi
+    if [ -d "$goroot" ]; then
+        $as_root rm -rf "$goroot"
+        say "removed $goroot"
+    else
+        say "nothing installed at $goroot"
+    fi
+    if [ -f "$CONF" ] && [ "$(sed -n 's/^parent=//p' "$CONF")" = "$parent" ]; then
+        rm -f "$CONF"
+    fi
+    say "your workspace (modules, go install'd tools) was left alone"
+}
+
+# same location `go env GOENV` uses on Linux/BSD and macOS
+go_env_file() {
+    if [ "$(uname -s)" = Darwin ]; then echo "$HOME/Library/Application Support/go/env"
+    else echo "${XDG_CONFIG_HOME:-$HOME/.config}/go/env"; fi
+}
+
+# --- args -------------------------------------------------------------------
+force=0
+do_uninstall=0
+want=""
+mode=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)      usage; exit 0 ;;
+        -u|--uninstall) do_uninstall=1 ;;
+        -f|--force)     force=1 ;;
+        -o|--official)  set_location official ;;
+        -l|--local)     set_location local ;;
+        -p|--prefix)    [ $# -ge 2 ] || die "--prefix needs a directory"
+                        set_location custom "$2"; shift ;;
+        --prefix=*)     set_location custom "${1#--prefix=}" ;;
+        -*)             die "unknown option: $1 (try -h)" ;;
+        *)              want="$1" ;;
+    esac
+    shift
+done
+
+# location: flag > saved config > ask > official
+if [ -z "$mode" ]; then
+    if load_config; then
+        :
+    elif [ "$do_uninstall" -eq 1 ]; then
+        die "no saved install found; say which one: -o, -l or -p DIR"
+    elif has_tty; then
+        ask_location
+    else
+        say "no terminal to ask on, using the official location"
+        set_location official
+    fi
+fi
+
+if [ "$do_uninstall" -eq 1 ]; then uninstall; exit 0; fi
+
+# moving to a different location? mention the old install
+if [ -f "$CONF" ]; then
+    old_parent="$(sed -n 's/^parent=//p' "$CONF")"
+    old_mode="$(sed -n 's/^mode=//p' "$CONF")"
+    if [ "$old_parent" != "$parent" ] && [ -d "$old_parent/go" ]; then
+        case "$old_mode" in
+            official) flag="-o" ;; local) flag="-l" ;; *) flag="-p $old_parent" ;;
+        esac
+        warn "an older install is still at $old_parent/go (remove it with: maukago -u $flag)"
+    fi
+fi
+
+detect_platform
+
+# --- resolve version + checksum from go.dev ---------------------------------
+if [ -z "$want" ]; then
+    say "asking go.dev for the latest version..."
+    version="$(fetch "https://go.dev/VERSION?m=text" | head -n1)"
+    [ -n "$version" ] || die "could not read latest version from go.dev"
+else
+    case "$want" in
+        go*) version="$want" ;;
+        *)   version="go$want" ;;
+    esac
+fi
+
+file="$version.$os-$arch.tar.gz"
+
+say "looking up checksum for $file..."
+# go.dev's JSON is pretty-printed one key per line; find our file's sha256
+# without needing jq (fresh distro, remember).
+checksum="$(fetch "$DL_BASE/?mode=json&include=all" | awk -v f="$file" '
+    # no early exit: closing the pipe early makes curl complain
+    done              { next }
+    index($0, "\"filename\": \"" f "\"") { hit = 1; next }
+    hit && /"sha256"/ { gsub(/.*"sha256": *"|".*/, ""); print; done = 1 }
+    hit && /}/        { hit = 0 }
+')"
+[ -n "$checksum" ] || die "$file not found on go.dev (typo in the version?)"
+
+# --- already installed? -----------------------------------------------------
+if [ -f "$goroot/VERSION" ] && [ "$force" -eq 0 ]; then
+    current="$(head -n1 "$goroot/VERSION")"
+    if [ "$current" = "$version" ]; then
+        save_config
+        say "$version is already installed at $goroot (use -f to reinstall)"
+        exit 0
+    fi
+    say "switching $current -> $version"
+fi
+
+# --- download, verify, install ----------------------------------------------
+pick_root
+
+dl="$(mktemp -d)"
+stage=""
+cleanup() { rm -rf "$dl"; [ -z "$stage" ] || $as_root rm -rf "$stage"; }
+trap cleanup EXIT INT TERM
+
+say "downloading $DL_BASE/$file"
+fetch_to "$DL_BASE/$file" "$dl/$file"
+
+got="$(sha256 "$dl/$file")"
+[ "$got" = "$checksum" ] || die "checksum mismatch! expected $checksum, got $got"
+say "checksum ok"
+
+$as_root mkdir -p "$parent"
+stage="$($as_root mktemp -d "$parent/.maukago.XXXXXX")"   # same filesystem => atomic mv
+$as_root tar -C "$stage" -xzf "$dl/$file"
+[ -x "$stage/go/bin/go" ] || die "archive did not contain go/bin/go"
+
+# swap in the new tree; the old one is cleaned up with the stage dir
+[ ! -d "$goroot" ] || $as_root mv "$goroot" "$stage/go.old"
+$as_root mv "$stage/go" "$goroot"
+
+if [ "$mode" = local ]; then
+    mkdir -p "$LOCAL_GOBIN" "$LOCAL_GOPATH"
+    for b in go gofmt; do ln -sf "$goroot/bin/$b" "$LOCAL_GOBIN/$b"; done
+    # persisted in Go's own env file, so it works in every shell
+    "$goroot/bin/go" env -w GOPATH="$LOCAL_GOPATH" GOBIN="$LOCAL_GOBIN"
+fi
+
+save_config
+say "installed $("$goroot/bin/go" version) in $goroot"
+
+# --- PATH hints -------------------------------------------------------------
+on_path() { case ":$PATH:" in *":$1:"*) return 0;; esac; return 1; }
+
+if [ "$mode" = local ]; then
+    need="$LOCAL_GOBIN"
+else
+    gobin="$("$goroot/bin/go" env GOBIN)"
+    [ -n "$gobin" ] || gobin="$("$goroot/bin/go" env GOPATH | cut -d: -f1)/bin"
+    need="$goroot/bin $gobin"
+fi
+
+missing=""
+for d in $need; do on_path "$d" || missing="${missing:+$missing }$d"; done
+
+if [ -n "$missing" ]; then
+    joined="$(echo "$missing" | tr ' ' ':')"
+    warn "not on your PATH: $missing"
+    case "$(basename "${SHELL:-sh}")" in
+        fish) echo "  fish_add_path $missing" ;;
+        zsh)  echo "  echo 'export PATH=\"$joined:\$PATH\"' >> ~/.zshrc" ;;
+        bash) echo "  echo 'export PATH=\"$joined:\$PATH\"' >> ~/.bashrc" ;;
+        *)    echo "  export PATH=\"$joined:\$PATH\"   # add to your shell's startup file" ;;
+    esac
+fi
