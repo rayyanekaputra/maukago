@@ -15,7 +15,11 @@ man im tired of installing go each time i distrohop. lol. why did i create this 
 - skips the download if that version is already installed
 - tells you exactly what to add to your PATH for fish, zsh or bash, without touching your shell config
 
-all it needs is `curl` or `wget`, `tar` and `sha256sum` (or `shasum` on macos). a fresh install of pretty much any distro has those.
+## prerequisites
+
+- `curl` or `wget`, `tar` and `sha256sum` (or `shasum` on macos). a fresh install of pretty much any distro has those.
+- bash, zsh or fish, for the PATH step below.
+- write access to where go goes. the official location (`/usr/local/go`) needs sudo.
 
 ## usage
 
@@ -28,6 +32,32 @@ all it needs is `curl` or `wget`, `tar` and `sha256sum` (or `shasum` on macos). 
 ```
 
 after a distrohop, copy the script over and run it. thats it.
+
+## headsup
+
+if you have install go but cant run it, its probably because of the PATH have yet to be added.
+
+user only, everything in `~/.local` (replace `<your-user>` with your username):
+
+```fish
+fish_add_path /home/<your-user>/.local/bin                                      # fish
+```
+
+```sh
+echo 'export PATH="/home/<your-user>/.local/bin:$PATH"' >> ~/.zshrc             # zsh
+echo 'export PATH="/home/<your-user>/.local/bin:$PATH"' >> ~/.bashrc            # bash
+```
+
+system-wide, go in `/usr/local` and your packages in your home folder:
+
+```fish
+fish_add_path /usr/local/go/bin ~/go/bin                                        # fish
+```
+
+```sh
+echo 'export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"' >> ~/.zshrc           # zsh
+echo 'export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"' >> ~/.bashrc          # bash
+```
 
 ## where go goes
 
@@ -52,27 +82,6 @@ or skip the question with a flag:
 official is the default because thats what the go.dev install guide does. its also what you get when theres no terminal to ask on (like `curl ... | sh`).
 
 your choice gets saved in `~/.config/maukago/config`, so later runs just update go in the same place and `./maukago -u` knows what to remove. pass a different flag any time to move it. itll warn you that the old install is still there and give you the command to remove it.
-
-### local mode
-
-this is the one i use. everything stays under `~/.local`:
-
-- go itself goes in `~/.local/go`
-- `go` and `gofmt` get linked into `~/.local/bin`
-- your workspace (modules, build stuff) goes in `~/.local/share/go`
-- anything you `go install` lands in `~/.local/bin` too
-
-so you only need one thing on your PATH:
-
-```sh
-fish_add_path ~/.local/bin                               # fish
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc  # zsh
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc # bash
-```
-
-a lot of distros already put `~/.local/bin` on your PATH, so you might not need this at all.
-
-the workspace and install folders are set with `go env -w`, which saves them in go's own config file (`~/.config/go/env`). that means it works the same in every shell. uninstalling removes those settings again.
 
 ## uninstalling
 
