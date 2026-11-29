@@ -4,6 +4,8 @@
 
 man im tired of installing go each time i distrohop. lol. why did i create this script? because the fucking distro packages are always a few versions behind, and doing the go.dev tarball dance by hand gets old fast. so this is one script that grabs the official release straight from go.dev, checks it, and puts it where you want.
 
+![maukago demo](demo/maukago.gif)
+
 ## what it does
 
 - asks go.dev for the latest stable version (or uses the one you give it)
